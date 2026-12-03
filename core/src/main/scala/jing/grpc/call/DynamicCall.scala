@@ -1,0 +1,156 @@
+package jing.grpc.call
+
+import cats.effect.IO
+import jing.grpc.codec.{DescriptorCodec, Hex}
+import jing.grpc.dispatch.WireValue
+import cats.effect.std.Dispatcher
+import com.google.protobuf.ByteString
+import com.google.protobuf.Descriptors.{EnumValueDescriptor, FieldDescriptor, FileDescriptor, MethodDescriptor as ProtoMethod}
+import com.google.protobuf.DynamicMessage
+import fs2.grpc.client.{ClientOptions, Fs2ClientCall}
+import io.grpc.{Channel, Metadata, MethodDescriptor}
+import io.grpc.protobuf.ProtoUtils
+import scala.jdk.CollectionConverters.*
+
+object DynamicCall {
+  private val files = new java.util.concurrent.ConcurrentHashMap[String, List[FileDescriptor]]
+
+  def load(hex: String): List[FileDescriptor] =
+    files.computeIfAbsent(hex, key => DescriptorCodec.decode(Hex.decode(key)))
+
+  def methodDescriptor(method: ProtoMethod): MethodDescriptor[DynamicMessage, DynamicMessage] = {
+    val request = DynamicMessage.getDefaultInstance(method.getInputType)
+    val response = DynamicMessage.getDefaultInstance(method.getOutputType)
+    MethodDescriptor
+      .newBuilder(ProtoUtils.marshaller(request), ProtoUtils.marshaller(response))
+      .setType(MethodDescriptor.MethodType.UNARY)
+      .setFullMethodName(MethodDescriptor.generateFullMethodName(method.getService.getFullName, method.getName))
+      .build()
+  }
+
+  def invoke(
+      descriptorHex: String,
+      serviceFullName: String,
+      methodName: String,
+      fields: List[(String, WireValue)],
+  )(channel: Channel, dispatcher: Dispatcher[IO]): IO[DynamicMessage] =
+    IO.defer {
+      val service = load(descriptorHex)
+        .flatMap(_.getServices.asScala)
+        .find(_.getFullName == serviceFullName)
+        .getOrElse(throw new IllegalArgumentException(s"service $serviceFullName not found"))
+      val method = Option(service.findMethodByName(methodName))
+        .getOrElse(throw new IllegalArgumentException(s"method $methodName not found"))
+      val input = method.getInputType
+      val builder = DynamicMessage.newBuilder(input)
+      fields.foreach { (fieldName, value) =>
+        val field = Option(input.findFieldByName(fieldName))
+          .getOrElse(throw new IllegalArgumentException(s"field $fieldName not found"))
+        builder.setField(field, javaValue(field, value))
+      }
+      val request = builder.build()
+      Fs2ClientCall[IO]
+        .apply(channel, methodDescriptor(method), dispatcher, ClientOptions.default)
+        .flatMap(_.unaryToUnaryCall(request, new Metadata()))
+    }
+
+  def hasField(message: DynamicMessage, field: String): Boolean =
+    message.hasField(required(message, field))
+
+  def readMessage(message: DynamicMessage, field: String): DynamicMessage =
+    message.getField(required(message, field)).asInstanceOf[DynamicMessage]
+
+  def readString(message: DynamicMessage, field: String): String =
+    message.getField(required(message, field)).asInstanceOf[String]
+
+  def readBool(message: DynamicMessage, field: String): Boolean =
+    message.getField(required(message, field)).asInstanceOf[java.lang.Boolean].booleanValue
+
+  def readInt(message: DynamicMessage, field: String): Int =
+    message.getField(required(message, field)).asInstanceOf[java.lang.Integer].intValue
+
+  def readLong(message: DynamicMessage, field: String): Long =
+    message.getField(required(message, field)).asInstanceOf[java.lang.Long].longValue
+
+  def readFloat(message: DynamicMessage, field: String): Float =
+    message.getField(required(message, field)).asInstanceOf[java.lang.Float].floatValue
+
+  def readDouble(message: DynamicMessage, field: String): Double =
+    message.getField(required(message, field)).asInstanceOf[java.lang.Double].doubleValue
+
+  def readBytes(message: DynamicMessage, field: String): Array[Byte] =
+    message.getField(required(message, field)).asInstanceOf[ByteString].toByteArray
+
+  def readEnum(message: DynamicMessage, field: String): String =
+    message.getField(required(message, field)).asInstanceOf[EnumValueDescriptor].getName
+
+  def readRepeated(message: DynamicMessage, field: String): List[Any] =
+    repeated(message, field).asScala.toList
+
+  def readPairs(message: DynamicMessage, field: String): List[(Any, Any)] = {
+    val descriptor = required(message, field)
+    val key = descriptor.getMessageType.findFieldByName("key")
+    val value = descriptor.getMessageType.findFieldByName("value")
+    repeated(message, field).asScala.toList.map { entry =>
+      val item = entry.asInstanceOf[DynamicMessage]
+      item.getField(key) -> item.getField(value)
+    }
+  }
+
+  def asString(value: Any): String = value.asInstanceOf[String]
+  def asBool(value: Any): Boolean = value.asInstanceOf[java.lang.Boolean].booleanValue
+  def asInt(value: Any): Int = value.asInstanceOf[java.lang.Integer].intValue
+  def asLong(value: Any): Long = value.asInstanceOf[java.lang.Long].longValue
+  def asFloat(value: Any): Float = value.asInstanceOf[java.lang.Float].floatValue
+  def asDouble(value: Any): Double = value.asInstanceOf[java.lang.Double].doubleValue
+  def asBytes(value: Any): Array[Byte] = value.asInstanceOf[ByteString].toByteArray
+  def asEnum(value: Any): String = value.asInstanceOf[EnumValueDescriptor].getName
+  def asMessage(value: Any): DynamicMessage = value.asInstanceOf[DynamicMessage]
+  def asList(value: Any): List[Any] =
+    value.asInstanceOf[java.util.List[?]].asScala.toList
+
+  private def required(message: DynamicMessage, name: String): FieldDescriptor =
+    Option(message.getDescriptorForType.findFieldByName(name))
+      .getOrElse(throw new IllegalArgumentException(s"field $name not found"))
+
+  private def javaValue(field: FieldDescriptor, value: WireValue): AnyRef = value match {
+    case WireValue.Str(text)    => text
+    case WireValue.Bool(value)  => Boolean.box(value)
+    case WireValue.I32(value)   => Int.box(value)
+    case WireValue.I64(value)   => Long.box(value)
+    case WireValue.F32(value)   => Float.box(value)
+    case WireValue.F64(value)   => Double.box(value)
+    case WireValue.Bytes(bytes) => ByteString.copyFrom(bytes)
+    case WireValue.EnumName(name) =>
+      Option(field.getEnumType.findValueByName(name))
+        .getOrElse(throw new IllegalArgumentException(s"enum value `$name` is not valid for ${field.getEnumType.getFullName}"))
+    case WireValue.Msg(fields) =>
+      val nested = DynamicMessage.newBuilder(field.getMessageType)
+      fields.foreach { (name, inner) =>
+        val child = Option(field.getMessageType.findFieldByName(name))
+          .getOrElse(throw new IllegalArgumentException(s"field $name not found"))
+        nested.setField(child, javaValue(child, inner))
+      }
+      nested.build()
+    case WireValue.Repeated(values) =>
+      val list = new java.util.ArrayList[AnyRef]
+      values.foreach(value => list.add(javaValue(field, value)))
+      list
+    case WireValue.Pairs(entries) =>
+      val keyField = field.getMessageType.findFieldByName("key")
+      val valueField = field.getMessageType.findFieldByName("value")
+      val list = new java.util.ArrayList[AnyRef]
+      entries.foreach { (key, value) =>
+        list.add(
+          DynamicMessage.newBuilder(field.getMessageType)
+            .setField(keyField, javaValue(keyField, key))
+            .setField(valueField, javaValue(valueField, value))
+            .build()
+        )
+      }
+      list
+  }
+
+  private def repeated(message: DynamicMessage, field: String): java.util.List[?] =
+    message.getField(required(message, field)).asInstanceOf[java.util.List[?]]
+}

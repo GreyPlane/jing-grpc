@@ -1,0 +1,10 @@
+target/
+.bsp/
+.bloop/
+.metals/
+.idea/
+.vscode/
+project/target/
+project/project/
+project/metals.sbt
+metals.sbt
