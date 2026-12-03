@@ -1,46 +1,120 @@
 # Important
 
-This project is a copy from (jing)[https://github.com/TomasMikula/jing] and purely vibe coded.
+This project is a copy from [jing](https://github.com/TomasMikula/jing) and purely vibe coded.
 
 # jing-grpc
 
-A Jing-style macro reads a gRPC schema through server reflection and places the call with `DynamicMessage` and fs2-grpc. There is no sbt-protoc step and no ScalaPB code generation.
+`jing.grpc.reflect` reads one gRPC service through server reflection and stages it as a structural type. Calls go out as `DynamicMessage` through fs2-grpc. The schema is fixed when the macro expands.
+
+The public entry is one method. `host`, `port`, and `service` are compile-time literals:
 
 ```scala
-import fs2.grpc.syntax.all.*
+transparent inline def reflect(inline host: String, inline port: Int, inline service: String): Any
+```
 
+## Example
+
+The `example` project calls `com.stey.switch.api.grpc.reconline.SteySwitchReconlineService` on `stey-switch.stey.svc.cluster.local:9000`. The full program is `example/src/main/scala/example/switch.scala` and `Main.scala`.
+
+`reflect` needs literals, so the host and port are written again beside the `host` and `port` vals used to open the channel:
+
+```scala
 val api = jing.grpc.reflect(
-  "stey-sc.stey.svc.cluster.local",
+  "stey-switch.stey.svc.cluster.local",
   9000,
-  "com.stey.sc.api.grpc.config.SteyScConfigService",
+  "com.stey.switch.api.grpc.reconline.SteySwitchReconlineService",
 )
 
-val config: Resource[IO, api.Client] =
+val reconline: Resource[IO, api.Client] =
   for {
     dispatcher <- Dispatcher.parallel[IO]
     channel <- ManagedChannelBuilder.forAddress(host, port).usePlaintext().resource[IO]
     client <- api.clientResource(channel, dispatcher)
   } yield client
+```
 
-config.use {
-  _.com.stey.sc.api.grpc.config.SteyScConfigService
-    .ConfigKbKnowledgeUnset(projectId = "project", prompt = "prompt")
+`api` is a `SchemaClient`. `api.Client` is the bound root: packages, the service, enum constants, and oneof constructors. `api.SteySwitchReconlineService` is the service type, so a method can take the service directly. The value is the member on that root. `Main` opens the resource once and passes both:
+
+```scala
+reconline.use { root =>
+  val service = root.com.stey.switch.api.grpc.reconline.SteySwitchReconlineService
+  searchReconlineProjects(root, service)
 }
 ```
 
-The host, port, and service arguments are compile-time constants. The macro calls `grpc.reflection.v1alpha.ServerReflection` (the reflection Akka gRPC serves) and stages unary RPCs. Streaming RPCs are skipped. The macro then runs two passes:
-
-1. **Type pass.** Fold the package, service, rpc, and fields into a structural refinement. That refinement is `api.Client`, so a wrong field name fails compilation. Each service is also a type on `api`, named by the service: `api.SteySwitchReconlineService`. A method can take that type. The value is still `client.com.stey.switch.api.grpc.reconline.SteySwitchReconlineService`. Package segments stay on the value; a dotted type path would be read as a term selection.
-2. **Term pass.** Build a `Selectable` record. `clientResource` supplies the channel and dispatcher once. Each rpc closes over the descriptor bytes and calls `Fs2ClientCall` with `DynamicMessage`, returning `IO`.
-
-Unary RPCs stage every proto3 field: scalars, enums, nested messages, repeated fields, maps, `optional`, and oneofs. A proto3 `optional` value, and every message field, is `Option`; `None` leaves it unset. An enum field accepts its value names. Each value is also a member of the enum's full name, so `client.demo.Color.RED` is `"RED"`. A nested message is a named tuple, written `(city = "paris")`. A oneof case is built from the oneof name. On the way back, each oneof case is `Option`:
+A set call takes only the service. `rateLevelCode` is an optional `Code`, and a message whose only field is `underlying` is staged as that field, so the argument is `Option[String]`:
 
 ```scala
-client.demo.Greeter
-  .SayHello(who = client.demo.who.hello(name = "world"))
-  .map(_.body.hello.map(_.name))
+def configReconlineRatePlan(service: api.SteySwitchReconlineService): IO[Unit] =
+  service
+    .ReconlineRatePlanInfoSet(
+      projectId = projectId,
+      ratePlanId = ratePlanId,
+      rateLevelCode = Some("BAR"),
+      guarantee = None,
+      cancel = None,
+    )
+    .void
 ```
 
-Reflection follows the descriptor files the server returns. A recursive message is skipped.
+Search keeps the root because the sorter enums live there. Messages are named tuples. `None` leaves a field unset:
 
-The `example` project holds the switch calls. They use `reflect` on `stey-switch.stey.svc.cluster.local:9000`. `sbt example/compile` loads that schema. `sbt "example/run"` runs the reconline project search.
+```scala
+def searchReconlineProjects(
+    root: api.Client,
+    service: api.SteySwitchReconlineService,
+): IO[List[String]] = {
+  val enums = root.com.stey.common.sorter.grpc.Sorter.Order
+  service
+    .ReconlineProjectInfoSearch(
+      filter = Some((projectId = Some(projectId), idHotel = None)),
+      pager = Some((size = 20, current = 1)),
+      sorter = Some(
+        (
+          orders = List(
+            (
+              direction = enums.Direction.ASC,
+              property = root.com.stey.switch.api.grpc.reconline.ReconlineProjectInfoSearchRequest
+                .SortProperty.SORT_PROPERTY_PROJECT_ID,
+              ignoreCase = true,
+              nullHandling = enums.NullHandling.NATIVE,
+            )
+          )
+        )
+      ),
+    )
+    .map(_.projectInfos.map(_.idHotel))
+}
+```
+
+Hotel, project, rate-plan, and room-type ids in the example are generated at startup: one non-negative `Int` and three `UUID` strings.
+
+`sbt example/compile` loads the schema from the server. `sbt "example/run"` runs the project search. The channel is plaintext.
+
+## What the macro stages
+
+Reflection uses `grpc.reflection.v1alpha.ServerReflection` and follows the descriptor files the server returns. Unary RPCs are staged. Streaming RPCs and recursive messages are skipped.
+
+Each RPC returns `IO`. `clientResource` binds the root to the channel and dispatcher once. The fs2 `resource` on `ManagedChannelBuilder` owns channel shutdown.
+
+The staged root is a `Selectable`, so the call site does not import `scala.reflect.Selectable.reflectiveSelectable`. A wrong member name fails compilation.
+
+| Proto | Scala |
+| --- | --- |
+| scalar | the Scala type (`String`, `Int`, `Long`, `Boolean`, `Float`, `Double`, `Array[Byte]`) |
+| proto3 `optional` scalar or enum | `Option[T]` |
+| message field | `Option` of a named tuple |
+| `repeated` | `List` |
+| map | `Map` |
+| enum | a union of the value-name string literals |
+| empty message, including `google.protobuf.Empty` | `EmptyTuple` |
+
+Named tuples use `Tuple1` through `Tuple22`. A message with more fields uses `*:`. An empty result is `IO[EmptyTuple]`, so `.void` works. `pager.current` in this schema is 1-based.
+
+Enum constants are members of the bound root, at the enum's full name. `enums.Direction.ASC` has type `"ASC"`, and that literal fits the enum field. The same literal union is used for optional, repeated, map, and oneof enums.
+
+A message whose only field is named `underlying` is staged as that field. `Code` and `Text` are `String`. `I18nText` is `List[(locale: String, content: String)]`. The wire value is still the message. `Some` stays on an optional wrapper field, because an unset field and an empty wrapper differ.
+
+A request oneof case is a constructor on the bound root, named from the oneof. A message case takes the case fields. A scalar case takes one argument named after the case. On a response, the oneof is a member and each case is `Option`.
+
+When the reflected file has one service, its type name is the service name: `api.SteySwitchReconlineService`. When two services share a simple name, the type name is the full name with the dots turned into `_`.
