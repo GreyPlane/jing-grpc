@@ -8,7 +8,7 @@ import jing.grpc.ServiceClient
 import java.util.concurrent.TimeUnit
 import jing.grpc.call.DynamicCall
 import jing.grpc.codec.{DescriptorCodec, Hex}
-import jing.grpc.dispatch.{Case, Dispatch, Record, WireValue}
+import jing.grpc.dispatch.{Case, Dispatch, Record, ProtoValue}
 import jing.grpc.schema.*
 import scala.quoted.*
 
@@ -96,11 +96,11 @@ private[grpc] object Stage {
       }
     }
 
-    def wireEntries(args: Expr[Seq[Any]], members: List[Member]): Expr[List[(String, WireValue)]] = {
+    def wireEntries(args: Expr[Seq[Any]], members: List[Member]): Expr[List[(String, ProtoValue)]] = {
       val entries = members.zipWithIndex.map { (member, index) =>
         packedMember(member, at(args, index))
       }
-      if entries.isEmpty then '{ List.empty[(String, WireValue)] }
+      if entries.isEmpty then '{ List.empty[(String, ProtoValue)] }
       else '{ List(${ Varargs(entries) }*).flatten }
     }
 
@@ -109,23 +109,23 @@ private[grpc] object Stage {
       case _                                                        => None
     }
 
-    def packOptional(shape: Shape, optional: Boolean, value: Expr[Any]): Expr[Option[WireValue]] =
+    def packOptional(shape: Shape, optional: Boolean, value: Expr[Any]): Expr[Option[ProtoValue]] =
       if !optional then '{ Some(${ pack(shape, value) }) }
       else '{ $value.asInstanceOf[Option[Any]].map(inner => ${ pack(shape, 'inner) }) }
 
-    def pack(shape: Shape, value: Expr[Any]): Expr[WireValue] = shape match {
+    def pack(shape: Shape, value: Expr[Any]): Expr[ProtoValue] = shape match {
       case Shape.Scalar(scalar) => packScalar(scalar, value)
-      case Shape.EnumType(_, _) => '{ WireValue.EnumName(DynamicCall.asString($value)) }
+      case Shape.EnumType(_, _) => '{ ProtoValue.EnumName(DynamicCall.asString($value)) }
       case Shape.Record(_, members) =>
         underlying(members) match {
-          case Some(field) => '{ WireValue.Msg(${ packedMember(Member.Value(field), value) }.toList) }
-          case None        => '{ WireValue.Msg(${ wireFromTuple(value, members) }) }
+          case Some(field) => '{ ProtoValue.Msg(${ packedMember(Member.Value(field), value) }.toList) }
+          case None        => '{ ProtoValue.Msg(${ wireFromTuple(value, members) }) }
         }
       case Shape.Repeated(element) =>
-        '{ WireValue.Repeated($value.asInstanceOf[List[Any]].map(item => ${ pack(element, 'item) })) }
+        '{ ProtoValue.Repeated($value.asInstanceOf[List[Any]].map(item => ${ pack(element, 'item) })) }
       case Shape.Dict(keyScalar, itemShape) =>
         '{
-          WireValue.Pairs($value.asInstanceOf[Map[Any, Any]].toList.map { pair =>
+          ProtoValue.Pairs($value.asInstanceOf[Map[Any, Any]].toList.map { pair =>
             val key = pair._1
             val item = pair._2
             (${ pack(Shape.Scalar(keyScalar), 'key) }, ${ pack(itemShape, 'item) })
@@ -133,16 +133,16 @@ private[grpc] object Stage {
         }
     }
 
-    def packScalar(scalar: Scalar, value: Expr[Any]): Expr[WireValue] = scalar match {
-      case Scalar.Str => '{ WireValue.Str(DynamicCall.asString($value)) }
-      case Scalar.Bool => '{ WireValue.Bool(DynamicCall.asBool($value)) }
+    def packScalar(scalar: Scalar, value: Expr[Any]): Expr[ProtoValue] = scalar match {
+      case Scalar.Str => '{ ProtoValue.Str(DynamicCall.asString($value)) }
+      case Scalar.Bool => '{ ProtoValue.Bool(DynamicCall.asBool($value)) }
       case Scalar.I32 | Scalar.U32 | Scalar.S32 | Scalar.Fixed32 | Scalar.Sfixed32 =>
-        '{ WireValue.I32(DynamicCall.asInt($value)) }
+        '{ ProtoValue.I32(DynamicCall.asInt($value)) }
       case Scalar.I64 | Scalar.U64 | Scalar.S64 | Scalar.Fixed64 | Scalar.Sfixed64 =>
-        '{ WireValue.I64(DynamicCall.asLong($value)) }
-      case Scalar.F32   => '{ WireValue.F32(DynamicCall.asFloat($value)) }
-      case Scalar.F64   => '{ WireValue.F64(DynamicCall.asDouble($value)) }
-      case Scalar.Bytes => '{ WireValue.Bytes(DynamicCall.asBytes($value)) }
+        '{ ProtoValue.I64(DynamicCall.asLong($value)) }
+      case Scalar.F32   => '{ ProtoValue.F32(DynamicCall.asFloat($value)) }
+      case Scalar.F64   => '{ ProtoValue.F64(DynamicCall.asDouble($value)) }
+      case Scalar.Bytes => '{ ProtoValue.Bytes(DynamicCall.asBytes($value)) }
     }
 
     def readMembers[A: Type](message: Expr[DynamicMessage], members: List[Member]): Expr[A] = {
@@ -160,16 +160,16 @@ private[grpc] object Stage {
       '{ $tuple.asInstanceOf[A] }
     }
 
-    def wireFromTuple(value: Expr[Any], members: List[Member]): Expr[List[(String, WireValue)]] = {
+    def wireFromTuple(value: Expr[Any], members: List[Member]): Expr[List[(String, ProtoValue)]] = {
       val entries = members.zipWithIndex.map { (member, index) =>
         val elem = '{ $value.asInstanceOf[Tuple].productElement(${ Expr(index) }) }
         packedMember(member, elem)
       }
-      if entries.isEmpty then '{ List.empty[(String, WireValue)] }
+      if entries.isEmpty then '{ List.empty[(String, ProtoValue)] }
       else '{ List(${ Varargs(entries) }*).flatten }
     }
 
-    def packedMember(member: Member, value: Expr[Any]): Expr[Option[(String, WireValue)]] = member match {
+    def packedMember(member: Member, value: Expr[Any]): Expr[Option[(String, ProtoValue)]] = member match {
       case Member.Value(field) =>
         '{ ${ packOptional(field.shape, field.optional, value) }.map(packed => (${ Expr(field.name) }, packed)) }
       case Member.Choice(_, _) =>
@@ -334,7 +334,7 @@ private[grpc] object Stage {
         }
       case Shape.Record(_, members) =>
         '{
-          new Case(${ Expr(choice.name) }, ${ valueMap(args, members) }, WireValue.Msg(${ wireEntries(args, members) }))
+          new Case(${ Expr(choice.name) }, ${ valueMap(args, members) }, ProtoValue.Msg(${ wireEntries(args, members) }))
             .asInstanceOf[A]
         }
       case other =>

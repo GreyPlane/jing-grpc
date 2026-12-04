@@ -2,7 +2,7 @@ package jing.grpc.call
 
 import cats.effect.IO
 import jing.grpc.codec.{DescriptorCodec, Hex}
-import jing.grpc.dispatch.WireValue
+import jing.grpc.dispatch.ProtoValue
 import cats.effect.std.Dispatcher
 import com.google.protobuf.ByteString
 import com.google.protobuf.Descriptors.{EnumValueDescriptor, FieldDescriptor, FileDescriptor, MethodDescriptor as ProtoMethod}
@@ -32,7 +32,7 @@ object DynamicCall {
       descriptorHex: String,
       serviceFullName: String,
       methodName: String,
-      fields: List[(String, WireValue)],
+      fields: List[(String, ProtoValue)],
   )(channel: Channel, dispatcher: Dispatcher[IO]): IO[DynamicMessage] =
     IO.defer {
       val service = load(descriptorHex)
@@ -113,18 +113,18 @@ object DynamicCall {
     Option(message.getDescriptorForType.findFieldByName(name))
       .getOrElse(throw new IllegalArgumentException(s"field $name not found"))
 
-  private def javaValue(field: FieldDescriptor, value: WireValue): AnyRef = value match {
-    case WireValue.Str(text)    => text
-    case WireValue.Bool(value)  => Boolean.box(value)
-    case WireValue.I32(value)   => Int.box(value)
-    case WireValue.I64(value)   => Long.box(value)
-    case WireValue.F32(value)   => Float.box(value)
-    case WireValue.F64(value)   => Double.box(value)
-    case WireValue.Bytes(bytes) => ByteString.copyFrom(bytes)
-    case WireValue.EnumName(name) =>
+  private def javaValue(field: FieldDescriptor, value: ProtoValue): AnyRef = value match {
+    case ProtoValue.Str(text)    => text
+    case ProtoValue.Bool(value)  => Boolean.box(value)
+    case ProtoValue.I32(value)   => Int.box(value)
+    case ProtoValue.I64(value)   => Long.box(value)
+    case ProtoValue.F32(value)   => Float.box(value)
+    case ProtoValue.F64(value)   => Double.box(value)
+    case ProtoValue.Bytes(bytes) => ByteString.copyFrom(bytes)
+    case ProtoValue.EnumName(name) =>
       Option(field.getEnumType.findValueByName(name))
         .getOrElse(throw new IllegalArgumentException(s"enum value `$name` is not valid for ${field.getEnumType.getFullName}"))
-    case WireValue.Msg(fields) =>
+    case ProtoValue.Msg(fields) =>
       val nested = DynamicMessage.newBuilder(field.getMessageType)
       fields.foreach { (name, inner) =>
         val child = Option(field.getMessageType.findFieldByName(name))
@@ -132,11 +132,11 @@ object DynamicCall {
         nested.setField(child, javaValue(child, inner))
       }
       nested.build()
-    case WireValue.Repeated(values) =>
+    case ProtoValue.Repeated(values) =>
       val list = new java.util.ArrayList[AnyRef]
       values.foreach(value => list.add(javaValue(field, value)))
       list
-    case WireValue.Pairs(entries) =>
+    case ProtoValue.Pairs(entries) =>
       val keyField = field.getMessageType.findFieldByName("key")
       val valueField = field.getMessageType.findFieldByName("value")
       val list = new java.util.ArrayList[AnyRef]

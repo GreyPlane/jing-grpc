@@ -1,6 +1,6 @@
 package jing.grpc.dispatch
 
-enum WireValue {
+enum ProtoValue {
   case Str(value: String)
   case Bool(value: Boolean)
   case I32(value: Int)
@@ -9,7 +9,7 @@ enum WireValue {
   case F64(value: Double)
   case Bytes(value: Array[Byte])
   case EnumName(name: String)
-  case Msg(fields: List[(String, WireValue)])
-  case Repeated(values: List[WireValue])
-  case Pairs(entries: List[(WireValue, WireValue)])
+  case Msg(fields: List[(String, ProtoValue)])
+  case Repeated(values: List[ProtoValue])
+  case Pairs(entries: List[(ProtoValue, ProtoValue)])
 }

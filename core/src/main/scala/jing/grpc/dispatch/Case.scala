@@ -11,7 +11,7 @@ import scala.collection.immutable.Map
 final class Case(
     private[grpc] val jingGrpcCase: String,
     values: Map[String, Any],
-    private[grpc] val jingGrpcValue: WireValue,
+    private[grpc] val jingGrpcValue: ProtoValue,
 ) extends Dispatch {
   def selectDynamic(name: String): Any =
     values.getOrElse(name, throw new NoSuchElementException(s"jing.grpc: no member '$name'"))
