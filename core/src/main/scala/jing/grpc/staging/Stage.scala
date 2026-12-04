@@ -2,6 +2,7 @@ package jing.grpc.staging
 
 import cats.effect.{Async, Resource}
 import cats.effect.std.Dispatcher
+import com.google.protobuf.Descriptors.FileDescriptor
 import com.google.protobuf.DynamicMessage
 import io.grpc.{Channel, ManagedChannel, ManagedChannelBuilder}
 import jing.grpc.ServiceClient
@@ -21,6 +22,10 @@ import scala.quoted.*
   * accepts only those value names. On the way back, each oneof case is an `Option`.
   */
 private[grpc] object Stage {
+  // A class file string constant is at most 65535 bytes. The descriptor hex is split
+  // below that and joined again when the client opens.
+  private val DescriptorChunk = 48000
+
   // `usePlaintext` returns the builder's self type, which does not satisfy the
   // fs2-grpc `ManagedChannelBuilder` extension. Shutdown matches that extension:
   // orderly, then 30 seconds, then `shutdownNow`.
@@ -80,6 +85,7 @@ private[grpc] object Stage {
         rpc: Rpc,
         channel: Expr[Channel],
         dispatcher: Expr[Dispatcher[F]],
+        descriptors: Expr[List[FileDescriptor]],
     ): StagedMethod = {
       val responseTpe = readRecord(rpc.output.members)
       val methodType = MethodType(paramNames(rpc.input.members))(
@@ -89,7 +95,7 @@ private[grpc] object Stage {
       val body = responseTpe.asType match {
         case '[response] =>
           '{ (args: Seq[Any]) =>
-            ${ call[response](service, rpc, '{ args }, channel, dispatcher) }
+            ${ call[response](service, rpc, '{ args }, channel, dispatcher, descriptors) }
           }
       }
       new StagedMethod(rpc.name, methodType, body)
@@ -101,13 +107,18 @@ private[grpc] object Stage {
         args: Expr[Seq[Any]],
         channel: Expr[Channel],
         dispatcher: Expr[Dispatcher[F]],
+        descriptors: Expr[List[FileDescriptor]],
     ): Expr[F[Response]] = {
-      val hex = Expr(Hex.encode(DescriptorCodec.encode(schema.descriptor)))
       '{
         given Async[F] = $async
         Async[F].map(
           DynamicCall
-            .invoke[F]($hex, ${ Expr(service.fullName) }, ${ Expr(rpc.name) }, ${ wireEntries(args, rpc.input.members) })(
+            .invoke[F](
+              $descriptors,
+              ${ Expr(service.fullName) },
+              ${ Expr(rpc.name) },
+              ${ wireEntries(args, rpc.input.members) },
+            )(
               $channel,
               $dispatcher,
             )
@@ -557,6 +568,7 @@ private[grpc] object Stage {
     def assemble(
         channel: Expr[Channel],
         dispatcher: Expr[Dispatcher[F]],
+        descriptors: Expr[List[FileDescriptor]],
     ): (Staged, List[(List[String], TypeRepr)], List[String]) = {
       val tree = new Branch
       val services = List.newBuilder[(List[String], TypeRepr)]
@@ -586,7 +598,7 @@ private[grpc] object Stage {
         fullName.split('.').filter(_.nonEmpty).toList
       val packagePath = segments(schema.packageName)
       schema.services.foreach { service =>
-        val methods = service.rpcs.map(rpc => stageRpc(service, rpc, channel, dispatcher))
+        val methods = service.rpcs.map(rpc => stageRpc(service, rpc, channel, dispatcher, descriptors))
         val staged = named(service.name, methods)
         val path = packagePath :+ service.name
         services += (path -> staged.tpe)
@@ -619,16 +631,24 @@ private[grpc] object Stage {
       }
     }
 
-    def rpcMethods(channel: Expr[Channel], dispatcher: Expr[Dispatcher[F]]): List[StagedMethod] =
+    def rpcMethods(
+        channel: Expr[Channel],
+        dispatcher: Expr[Dispatcher[F]],
+        descriptors: Expr[List[FileDescriptor]],
+    ): List[StagedMethod] =
       schema.services match {
-        case List(service) => service.rpcs.map(rpc => stageRpc(service, rpc, channel, dispatcher))
+        case List(service) => service.rpcs.map(rpc => stageRpc(service, rpc, channel, dispatcher, descriptors))
         case other =>
           report.errorAndAbort(s"reflection staged ${other.length} services; `client` binds one service")
       }
 
-    def bind(channel: Expr[Channel], dispatcher: Expr[Dispatcher[F]]): Staged = {
-      val (root, _, top) = assemble(channel, dispatcher)
-      val methods = rpcMethods(channel, dispatcher)
+    def bind(
+        channel: Expr[Channel],
+        dispatcher: Expr[Dispatcher[F]],
+        descriptors: Expr[List[FileDescriptor]],
+    ): Staged = {
+      val (root, _, top) = assemble(channel, dispatcher, descriptors)
+      val methods = rpcMethods(channel, dispatcher, descriptors)
       val taken = top.toSet
       methods.foreach { method =>
         if taken.contains(method.name) then
@@ -646,19 +666,28 @@ private[grpc] object Stage {
       new Staged(tpe, merged)
     }
 
-    val bound = bind('{ null.asInstanceOf[Channel] }, '{ null.asInstanceOf[Dispatcher[F]] })
+    val encoded = Hex.encode(DescriptorCodec.encode(schema.descriptor))
+    val chunks = encoded.grouped(DescriptorChunk).toList
+    val descriptorParts =
+      if chunks.isEmpty then '{ Seq.empty[String] }
+      else '{ Seq[String](${ Varargs(chunks.map(Expr(_))) }*) }
+    val bound = bind(
+      '{ null.asInstanceOf[Channel] },
+      '{ null.asInstanceOf[Dispatcher[F]] },
+      '{ null.asInstanceOf[List[FileDescriptor]] },
+    )
     val declared = schema.services.head
     val path = schema.packageName.split('.').filter(_.nonEmpty).toList :+ declared.name
     bound.tpe.asType match {
       case '[svc] =>
         val built = '{
           given Async[F] = $async
-          val open = (channel: Channel, dispatcher: Dispatcher[F]) =>
-            ${ bind('channel, 'dispatcher).record }.asInstanceOf[svc]
+          val open = (channel: Channel, dispatcher: Dispatcher[F], descriptors: List[FileDescriptor]) =>
+            ${ bind('channel, 'dispatcher, 'descriptors).record }.asInstanceOf[svc]
           new ServiceClient[F, svc](for {
             dispatcher <- Dispatcher.parallel[F]
             channel <- plaintext[F]($host, $port)
-          } yield open(channel, dispatcher))
+          } yield open(channel, dispatcher, DynamicCall.filesFrom($descriptorParts)))
         }
         val effectCtor = TypeRepr.of[F[Any]] match {
           case AppliedType(constructor, _) => constructor

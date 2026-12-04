@@ -15,7 +15,10 @@ import scala.jdk.CollectionConverters.*
 object DynamicCall {
   private val files = new java.util.concurrent.ConcurrentHashMap[String, List[FileDescriptor]]
 
-  def load(hex: String): List[FileDescriptor] =
+  def filesFrom(parts: Seq[String]): List[FileDescriptor] =
+    load(parts.mkString)
+
+  private def load(hex: String): List[FileDescriptor] =
     files.computeIfAbsent(hex, key => DescriptorCodec.decode(Hex.decode(key)))
 
   def methodDescriptor(method: ProtoMethod): MethodDescriptor[DynamicMessage, DynamicMessage] = {
@@ -29,14 +32,14 @@ object DynamicCall {
   }
 
   def invoke[F[_]: Async](
-      descriptorHex: String,
+      descriptors: List[FileDescriptor],
       serviceFullName: String,
       methodName: String,
       fields: List[(String, ProtoValue)],
   )(channel: Channel, dispatcher: Dispatcher[F]): F[DynamicMessage] = {
     val F = Async[F]
     F.defer {
-      val service = load(descriptorHex)
+      val service = descriptors
         .flatMap(_.getServices.asScala)
         .find(_.getFullName == serviceFullName)
         .getOrElse(throw new IllegalArgumentException(s"service $serviceFullName not found"))
