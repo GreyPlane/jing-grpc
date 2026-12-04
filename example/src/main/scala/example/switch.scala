@@ -14,7 +14,7 @@ object switch {
   private val roomTypeId = UUID.randomUUID().toString
 
   // The host, port, and service arguments have to be literals.
-  val reconline = jing.grpc.client(
+  val reconline = jing.grpc.client[IO](
     "stey-switch.stey.svc.cluster.local",
     9000,
     "com.stey.switch.api.grpc.reconline.SteySwitchReconlineService",

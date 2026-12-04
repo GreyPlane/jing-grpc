@@ -1,12 +1,18 @@
 package jing.grpc.staging
 
+import cats.effect.Async
 import jing.grpc.reflection.Reflect
 import jing.grpc.schema.Schema
 import scala.quoted.*
 
 private[grpc] object ProtoMacro {
-  def expandClient(host: Expr[String], port: Expr[Int], service: Expr[String])(using Quotes): Expr[Any] =
-    Stage.stagedClient(load(host, port, service), host, port)
+  def expandClient[F[_]: Type](
+      host: Expr[String],
+      port: Expr[Int],
+      service: Expr[String],
+      async: Expr[Async[F]],
+  )(using Quotes): Expr[Any] =
+    Stage.stagedClient[F](load(host, port, service), host, port, async)
 
   private def load(host: Expr[String], port: Expr[Int], service: Expr[String])(using Quotes): Schema = {
     import quotes.reflect.*

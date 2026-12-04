@@ -8,8 +8,10 @@ This project is a copy from [jing](https://github.com/TomasMikula/jing) and pure
 
 `host`, `port`, and `service` are compile-time literals. `client` opens the channel. `use` yields one value: the RPC methods, plus the package tree that holds enum constants and oneof constructors.
 
+`F` is any `Async`. The example uses `IO`. The type argument is written at the call because the host, port, and service do not determine it.
+
 ```scala
-transparent inline def client(inline host: String, inline port: Int, inline service: String): Any
+transparent inline def client[F[_]: Async](inline host: String, inline port: Int, inline service: String): Any
 ```
 
 ## Example
@@ -19,7 +21,7 @@ The `example` project calls `com.stey.switch.api.grpc.reconline.SteySwitchReconl
 `client` needs literals. It builds the dispatcher and the plaintext channel. `use` yields one value, so an RPC is a method on it and the enums are members of that same value:
 
 ```scala
-val reconline = jing.grpc.client(
+val reconline = jing.grpc.client[IO](
   "stey-switch.stey.svc.cluster.local",
   9000,
   "com.stey.switch.api.grpc.reconline.SteySwitchReconlineService",
@@ -82,7 +84,7 @@ Hotel, project, rate-plan, and room-type ids in the example are generated at sta
 
 Reflection uses `grpc.reflection.v1alpha.ServerReflection` and follows the descriptor files the server returns. Unary RPCs are staged. Streaming RPCs and recursive messages are skipped.
 
-Each RPC returns `IO`. `client` binds the value to a channel and dispatcher it acquires itself. On release it requests an orderly shutdown, waits up to 30 seconds, then calls `shutdownNow` if the channel is still open.
+Each RPC returns `F`. `client` binds the value to a channel and dispatcher it acquires itself. On release it requests an orderly shutdown, waits up to 30 seconds, then calls `shutdownNow` if the channel is still open.
 
 The staged value is a `Selectable`, so the call site does not import `scala.reflect.Selectable.reflectiveSelectable`. A wrong member name fails compilation.
 
@@ -96,7 +98,7 @@ The staged value is a `Selectable`, so the call site does not import `scala.refl
 | enum | a union of the value-name string literals |
 | empty message, including `google.protobuf.Empty` | `EmptyTuple` |
 
-Named tuples use `Tuple1` through `Tuple22`. A message with more fields uses `*:`. An empty result is `IO[EmptyTuple]`, so `.void` works. `pager.current` in this schema is 1-based.
+Named tuples use `Tuple1` through `Tuple22`. A message with more fields uses `*:`. An empty result is `F[EmptyTuple]`, so `.void` works. `pager.current` in this schema is 1-based.
 
 Enum constants are members of the yielded value, at the enum's full name. `enums.Direction.ASC` has type `"ASC"`, and that literal fits the enum field. The same literal union is used for optional, repeated, map, and oneof enums.
 

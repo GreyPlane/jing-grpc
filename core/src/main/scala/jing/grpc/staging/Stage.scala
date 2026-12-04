@@ -1,6 +1,6 @@
 package jing.grpc.staging
 
-import cats.effect.{IO, Resource}
+import cats.effect.{Async, Resource}
 import cats.effect.std.Dispatcher
 import com.google.protobuf.DynamicMessage
 import io.grpc.{Channel, ManagedChannel, ManagedChannelBuilder}
@@ -24,19 +24,38 @@ private[grpc] object Stage {
   // `usePlaintext` returns the builder's self type, which does not satisfy the
   // fs2-grpc `ManagedChannelBuilder` extension. Shutdown matches that extension:
   // orderly, then 30 seconds, then `shutdownNow`.
-  private def plaintext(host: String, port: Int): Resource[IO, ManagedChannel] =
-    Resource.make(IO(ManagedChannelBuilder.forAddress(host, port).usePlaintext().build())) { channel =>
-      IO(channel.shutdown()) *>
-        IO.interruptible(channel.awaitTermination(30, TimeUnit.SECONDS)).flatMap { terminated =>
-          if terminated then IO.unit else IO(channel.shutdownNow()).void
+  private def plaintext[F[_]: Async](host: String, port: Int): Resource[F, ManagedChannel] = {
+    val F = Async[F]
+    Resource.make(F.delay(ManagedChannelBuilder.forAddress(host, port).usePlaintext().build())) { channel =>
+      F.productR(F.delay(channel.shutdown()))(
+        F.flatMap(F.interruptible(channel.awaitTermination(30, TimeUnit.SECONDS))) { terminated =>
+          if terminated then F.unit else F.void(F.delay(channel.shutdownNow()))
         }
+      )
     }
+  }
 
-  def stagedClient(schema: Schema, host: Expr[String], port: Expr[Int])(using Quotes): Expr[Any] =
-    expand(schema, host, port)
+  def stagedClient[F[_]: Type](
+      schema: Schema,
+      host: Expr[String],
+      port: Expr[Int],
+      async: Expr[Async[F]],
+  )(using Quotes): Expr[Any] =
+    expand[F](schema, host, port, async)
 
-  private def expand(schema: Schema, host: Expr[String], port: Expr[Int])(using Quotes): Expr[Any] = {
+  private def expand[F[_]: Type](
+      schema: Schema,
+      host: Expr[String],
+      port: Expr[Int],
+      async: Expr[Async[F]],
+  )(using Quotes): Expr[Any] = {
     import quotes.reflect.*
+
+    def effect(result: TypeRepr): TypeRepr =
+      TypeRepr.of[F[Any]] match {
+        case AppliedType(constructor, _) => constructor.appliedTo(result)
+        case other                       => report.errorAndAbort(other.show)
+      }
 
     final class Staged(val tpe: TypeRepr, val record: Expr[Record])
     final class StagedMethod(val name: String, val tpe: TypeRepr, val body: Expr[Seq[Any] => Any])
@@ -60,12 +79,12 @@ private[grpc] object Stage {
         service: Service,
         rpc: Rpc,
         channel: Expr[Channel],
-        dispatcher: Expr[Dispatcher[IO]],
+        dispatcher: Expr[Dispatcher[F]],
     ): StagedMethod = {
       val responseTpe = readRecord(rpc.output.members)
       val methodType = MethodType(paramNames(rpc.input.members))(
         _ => paramTypes(rpc.input.members),
-        _ => TypeRepr.of[IO].appliedTo(responseTpe),
+        _ => effect(responseTpe),
       )
       val body = responseTpe.asType match {
         case '[response] =>
@@ -81,18 +100,20 @@ private[grpc] object Stage {
         rpc: Rpc,
         args: Expr[Seq[Any]],
         channel: Expr[Channel],
-        dispatcher: Expr[Dispatcher[IO]],
-    ): Expr[IO[Response]] = {
+        dispatcher: Expr[Dispatcher[F]],
+    ): Expr[F[Response]] = {
       val hex = Expr(Hex.encode(DescriptorCodec.encode(schema.descriptor)))
       '{
-        DynamicCall
-          .invoke($hex, ${ Expr(service.fullName) }, ${ Expr(rpc.name) }, ${ wireEntries(args, rpc.input.members) })(
-            $channel,
-            $dispatcher,
-          )
-          .map { (message: DynamicMessage) =>
-            ${ readMembers[Response]('{ message }, rpc.output.members) }
-          }
+        given Async[F] = $async
+        Async[F].map(
+          DynamicCall
+            .invoke[F]($hex, ${ Expr(service.fullName) }, ${ Expr(rpc.name) }, ${ wireEntries(args, rpc.input.members) })(
+              $channel,
+              $dispatcher,
+            )
+        ) { (message: DynamicMessage) =>
+          ${ readMembers[Response]('{ message }, rpc.output.members) }
+        }
       }
     }
 
@@ -535,7 +556,7 @@ private[grpc] object Stage {
 
     def assemble(
         channel: Expr[Channel],
-        dispatcher: Expr[Dispatcher[IO]],
+        dispatcher: Expr[Dispatcher[F]],
     ): (Staged, List[(List[String], TypeRepr)], List[String]) = {
       val tree = new Branch
       val services = List.newBuilder[(List[String], TypeRepr)]
@@ -598,14 +619,14 @@ private[grpc] object Stage {
       }
     }
 
-    def rpcMethods(channel: Expr[Channel], dispatcher: Expr[Dispatcher[IO]]): List[StagedMethod] =
+    def rpcMethods(channel: Expr[Channel], dispatcher: Expr[Dispatcher[F]]): List[StagedMethod] =
       schema.services match {
         case List(service) => service.rpcs.map(rpc => stageRpc(service, rpc, channel, dispatcher))
         case other =>
           report.errorAndAbort(s"reflection staged ${other.length} services; `client` binds one service")
       }
 
-    def bind(channel: Expr[Channel], dispatcher: Expr[Dispatcher[IO]]): Staged = {
+    def bind(channel: Expr[Channel], dispatcher: Expr[Dispatcher[F]]): Staged = {
       val (root, _, top) = assemble(channel, dispatcher)
       val methods = rpcMethods(channel, dispatcher)
       val taken = top.toSet
@@ -625,20 +646,28 @@ private[grpc] object Stage {
       new Staged(tpe, merged)
     }
 
-    val bound = bind('{ null.asInstanceOf[Channel] }, '{ null.asInstanceOf[Dispatcher[IO]] })
+    val bound = bind('{ null.asInstanceOf[Channel] }, '{ null.asInstanceOf[Dispatcher[F]] })
     val declared = schema.services.head
     val path = schema.packageName.split('.').filter(_.nonEmpty).toList :+ declared.name
     bound.tpe.asType match {
       case '[svc] =>
         val built = '{
-          val open = (channel: Channel, dispatcher: Dispatcher[IO]) =>
+          given Async[F] = $async
+          val open = (channel: Channel, dispatcher: Dispatcher[F]) =>
             ${ bind('channel, 'dispatcher).record }.asInstanceOf[svc]
-          new ServiceClient[svc](for {
-            dispatcher <- Dispatcher.parallel[IO]
-            channel <- plaintext($host, $port)
+          new ServiceClient[F, svc](for {
+            dispatcher <- Dispatcher.parallel[F]
+            channel <- plaintext[F]($host, $port)
           } yield open(channel, dispatcher))
         }
-        val base = TypeRepr.of[ServiceClient].appliedTo(TypeRepr.of[svc])
+        val effectCtor = TypeRepr.of[F[Any]] match {
+          case AppliedType(constructor, _) => constructor
+          case other                       => report.errorAndAbort(other.show)
+        }
+        val base = TypeRepr.of[ServiceClient[F, Any]] match {
+          case AppliedType(constructor, _) => constructor.appliedTo(List(effectCtor, TypeRepr.of[svc]))
+          case other                       => report.errorAndAbort(other.show)
+        }
         val typedRepr = if declared.name == "Service" then base else serviceTypes(base, List(path -> bound.tpe))
         typedRepr.asType match {
           case '[typed] => '{ $built.asInstanceOf[typed] }

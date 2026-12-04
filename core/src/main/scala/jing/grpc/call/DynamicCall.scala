@@ -1,6 +1,6 @@
 package jing.grpc.call
 
-import cats.effect.IO
+import cats.effect.Async
 import jing.grpc.codec.{DescriptorCodec, Hex}
 import jing.grpc.dispatch.ProtoValue
 import cats.effect.std.Dispatcher
@@ -28,13 +28,14 @@ object DynamicCall {
       .build()
   }
 
-  def invoke(
+  def invoke[F[_]: Async](
       descriptorHex: String,
       serviceFullName: String,
       methodName: String,
       fields: List[(String, ProtoValue)],
-  )(channel: Channel, dispatcher: Dispatcher[IO]): IO[DynamicMessage] =
-    IO.defer {
+  )(channel: Channel, dispatcher: Dispatcher[F]): F[DynamicMessage] = {
+    val F = Async[F]
+    F.defer {
       val service = load(descriptorHex)
         .flatMap(_.getServices.asScala)
         .find(_.getFullName == serviceFullName)
@@ -49,10 +50,11 @@ object DynamicCall {
         builder.setField(field, javaValue(field, value))
       }
       val request = builder.build()
-      Fs2ClientCall[IO]
-        .apply(channel, methodDescriptor(method), dispatcher, ClientOptions.default)
-        .flatMap(_.unaryToUnaryCall(request, new Metadata()))
+      F.flatMap(
+        Fs2ClientCall[F].apply(channel, methodDescriptor(method), dispatcher, ClientOptions.default)
+      )(_.unaryToUnaryCall(request, new Metadata()))
     }
+  }
 
   def hasField(message: DynamicMessage, field: String): Boolean =
     message.hasField(required(message, field))
