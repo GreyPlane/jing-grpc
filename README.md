@@ -4,48 +4,38 @@ This project is a copy from [jing](https://github.com/TomasMikula/jing) and pure
 
 # jing-grpc
 
-`jing.grpc.reflect` reads one gRPC service through server reflection and stages it as a structural type. Calls go out as `DynamicMessage` through fs2-grpc. The schema is fixed when the macro expands.
+`jing.grpc.client` reads one gRPC service through server reflection and stages it as a structural type. Calls go out as `DynamicMessage` through fs2-grpc. The schema is fixed when the macro expands.
 
-The public entry is one method. `host`, `port`, and `service` are compile-time literals:
+`host`, `port`, and `service` are compile-time literals. `client` opens the channel. `use` yields one value: the RPC methods, plus the package tree that holds enum constants and oneof constructors.
 
 ```scala
-transparent inline def reflect(inline host: String, inline port: Int, inline service: String): Any
+transparent inline def client(inline host: String, inline port: Int, inline service: String): Any
 ```
 
 ## Example
 
 The `example` project calls `com.stey.switch.api.grpc.reconline.SteySwitchReconlineService` on `stey-switch.stey.svc.cluster.local:9000`. The full program is `example/src/main/scala/example/switch.scala` and `Main.scala`.
 
-`reflect` needs literals, so the host and port are written again beside the `host` and `port` vals used to open the channel:
+`client` needs literals. It builds the dispatcher and the plaintext channel. `use` yields one value, so an RPC is a method on it and the enums are members of that same value:
 
 ```scala
-val api = jing.grpc.reflect(
+val reconline = jing.grpc.client(
   "stey-switch.stey.svc.cluster.local",
   9000,
   "com.stey.switch.api.grpc.reconline.SteySwitchReconlineService",
 )
 
-val reconline: Resource[IO, api.Client] =
-  for {
-    dispatcher <- Dispatcher.parallel[IO]
-    channel <- ManagedChannelBuilder.forAddress(host, port).usePlaintext().resource[IO]
-    client <- api.clientResource(channel, dispatcher)
-  } yield client
-```
-
-`api` is a `SchemaClient`. `api.Client` is the bound root: packages, the service, enum constants, and oneof constructors. `api.SteySwitchReconlineService` is the service type, so a method can take the service directly. The value is the member on that root. `Main` opens the resource once and passes both:
-
-```scala
-reconline.use { root =>
-  val service = root.com.stey.switch.api.grpc.reconline.SteySwitchReconlineService
-  searchReconlineProjects(root, service)
+reconline.use { api =>
+  searchReconlineProjects(api)
 }
 ```
 
-A set call takes only the service. `rateLevelCode` is an optional `Code`, and a message whose only field is `underlying` is staged as that field, so the argument is `Option[String]`:
+`reconline` is a `ServiceClient`. `reconline.Service` is the yielded type, so a method can take it without naming the structural refinement. The same type is also `reconline.SteySwitchReconlineService`. `resource` is the underlying `Resource` when it needs to be composed.
+
+A set call takes that service. `rateLevelCode` is an optional `Code`, and a message whose only field is `underlying` is staged as that field, so the argument is `Option[String]`:
 
 ```scala
-def configReconlineRatePlan(service: api.SteySwitchReconlineService): IO[Unit] =
+def configReconlineRatePlan(service: reconline.Service): IO[Unit] =
   service
     .ReconlineRatePlanInfoSet(
       projectId = projectId,
@@ -57,15 +47,12 @@ def configReconlineRatePlan(service: api.SteySwitchReconlineService): IO[Unit] =
     .void
 ```
 
-Search keeps the root because the sorter enums live there. Messages are named tuples. `None` leaves a field unset:
+Enum constants and oneof constructors are members of that same value, at their proto full name. A literal such as `"ASC"` also fits an enum field. Messages are named tuples. `None` leaves a field unset:
 
 ```scala
-def searchReconlineProjects(
-    root: api.Client,
-    service: api.SteySwitchReconlineService,
-): IO[List[String]] = {
-  val enums = root.com.stey.common.sorter.grpc.Sorter.Order
-  service
+def searchReconlineProjects(api: reconline.Service): IO[List[String]] = {
+  val enums = api.com.stey.common.sorter.grpc.Sorter.Order
+  api
     .ReconlineProjectInfoSearch(
       filter = Some((projectId = Some(projectId), idHotel = None)),
       pager = Some((size = 20, current = 1)),
@@ -74,7 +61,7 @@ def searchReconlineProjects(
           orders = List(
             (
               direction = enums.Direction.ASC,
-              property = root.com.stey.switch.api.grpc.reconline.ReconlineProjectInfoSearchRequest
+              property = api.com.stey.switch.api.grpc.reconline.ReconlineProjectInfoSearchRequest
                 .SortProperty.SORT_PROPERTY_PROJECT_ID,
               ignoreCase = true,
               nullHandling = enums.NullHandling.NATIVE,
@@ -95,9 +82,9 @@ Hotel, project, rate-plan, and room-type ids in the example are generated at sta
 
 Reflection uses `grpc.reflection.v1alpha.ServerReflection` and follows the descriptor files the server returns. Unary RPCs are staged. Streaming RPCs and recursive messages are skipped.
 
-Each RPC returns `IO`. `clientResource` binds the root to the channel and dispatcher once. The fs2 `resource` on `ManagedChannelBuilder` owns channel shutdown.
+Each RPC returns `IO`. `client` binds the value to a channel and dispatcher it acquires itself. On release it requests an orderly shutdown, waits up to 30 seconds, then calls `shutdownNow` if the channel is still open.
 
-The staged root is a `Selectable`, so the call site does not import `scala.reflect.Selectable.reflectiveSelectable`. A wrong member name fails compilation.
+The staged value is a `Selectable`, so the call site does not import `scala.reflect.Selectable.reflectiveSelectable`. A wrong member name fails compilation.
 
 | Proto | Scala |
 | --- | --- |
@@ -111,10 +98,38 @@ The staged root is a `Selectable`, so the call site does not import `scala.refle
 
 Named tuples use `Tuple1` through `Tuple22`. A message with more fields uses `*:`. An empty result is `IO[EmptyTuple]`, so `.void` works. `pager.current` in this schema is 1-based.
 
-Enum constants are members of the bound root, at the enum's full name. `enums.Direction.ASC` has type `"ASC"`, and that literal fits the enum field. The same literal union is used for optional, repeated, map, and oneof enums.
+Enum constants are members of the yielded value, at the enum's full name. `enums.Direction.ASC` has type `"ASC"`, and that literal fits the enum field. The same literal union is used for optional, repeated, map, and oneof enums.
 
 A message whose only field is named `underlying` is staged as that field. `Code` and `Text` are `String`. `I18nText` is `List[(locale: String, content: String)]`. The wire value is still the message. `Some` stays on an optional wrapper field, because an unset field and an empty wrapper differ.
 
-A request oneof case is a constructor on the bound root, named from the oneof. A message case takes the case fields. A scalar case takes one argument named after the case. On a response, the oneof is a member and each case is `Option`.
+A request oneof is a constructor on the yielded value, under the package, named from the oneof. A message case takes that message's fields. A scalar case takes one argument named after the case. On a response, the oneof is a member and each case is `Option`.
 
-When the reflected file has one service, its type name is the service name: `api.SteySwitchReconlineService`. When two services share a simple name, the type name is the full name with the dots turned into `_`.
+```protobuf
+message Update {
+  oneof payload {
+    User user = 1;
+    string note = 2;
+  }
+}
+message User {
+  string id = 1;
+  string name = 2;
+}
+```
+
+```scala
+api.Update(
+  payload = api.com.example.payload.user(id = "1", name = "ada"),
+)
+
+api.Update(
+  payload = api.com.example.payload.note(note = "hello"),
+)
+
+response.payload.user.map(_.name)
+response.payload.note
+```
+
+`response.payload.user` is `Option[(id: String, name: String)]`. `response.payload.note` is `Option[String]`. The case that was not selected is `None`.
+
+When the reflected file has one service, its type name is the service name: `client.SteySwitchReconlineService`. When two services share a simple name, the type name is the full name with the dots turned into `_`.

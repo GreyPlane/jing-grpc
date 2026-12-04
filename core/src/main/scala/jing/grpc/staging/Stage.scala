@@ -1,10 +1,11 @@
 package jing.grpc.staging
 
-import cats.effect.IO
+import cats.effect.{IO, Resource}
 import cats.effect.std.Dispatcher
 import com.google.protobuf.DynamicMessage
-import io.grpc.Channel
-import jing.grpc.SchemaClient
+import io.grpc.{Channel, ManagedChannel, ManagedChannelBuilder}
+import jing.grpc.ServiceClient
+import java.util.concurrent.TimeUnit
 import jing.grpc.call.DynamicCall
 import jing.grpc.codec.{DescriptorCodec, Hex}
 import jing.grpc.dispatch.{Case, Dispatch, Record, WireValue}
@@ -20,7 +21,21 @@ import scala.quoted.*
   * accepts only those value names. On the way back, each oneof case is an `Option`.
   */
 private[grpc] object Stage {
-  def staged(schema: Schema)(using Quotes): Expr[Any] = {
+  // `usePlaintext` returns the builder's self type, which does not satisfy the
+  // fs2-grpc `ManagedChannelBuilder` extension. Shutdown matches that extension:
+  // orderly, then 30 seconds, then `shutdownNow`.
+  private def plaintext(host: String, port: Int): Resource[IO, ManagedChannel] =
+    Resource.make(IO(ManagedChannelBuilder.forAddress(host, port).usePlaintext().build())) { channel =>
+      IO(channel.shutdown()) *>
+        IO.interruptible(channel.awaitTermination(30, TimeUnit.SECONDS)).flatMap { terminated =>
+          if terminated then IO.unit else IO(channel.shutdownNow()).void
+        }
+    }
+
+  def stagedClient(schema: Schema, host: Expr[String], port: Expr[Int])(using Quotes): Expr[Any] =
+    expand(schema, host, port)
+
+  private def expand(schema: Schema, host: Expr[String], port: Expr[Int])(using Quotes): Expr[Any] = {
     import quotes.reflect.*
 
     final class Staged(val tpe: TypeRepr, val record: Expr[Record])
@@ -518,7 +533,10 @@ private[grpc] object Stage {
           scala.collection.mutable.LinkedHashMap.empty
     ) extends Node
 
-    def assemble(channel: Expr[Channel], dispatcher: Expr[Dispatcher[IO]]): (Staged, List[(List[String], TypeRepr)]) = {
+    def assemble(
+        channel: Expr[Channel],
+        dispatcher: Expr[Dispatcher[IO]],
+    ): (Staged, List[(List[String], TypeRepr)], List[String]) = {
       val tree = new Branch
       val services = List.newBuilder[(List[String], TypeRepr)]
       def insert(path: List[String], staged: Staged): Unit = {
@@ -560,7 +578,7 @@ private[grpc] object Stage {
         case branch: Branch =>
           combine(branch.children.toList.map { (name, child) => name -> render(child) })
       }
-      (render(tree), services.result())
+      (render(tree), services.result(), tree.children.keys.toList)
     }
 
     def serviceTypes(client: TypeRepr, services: List[(List[String], TypeRepr)]): TypeRepr = {
@@ -580,15 +598,49 @@ private[grpc] object Stage {
       }
     }
 
-    val (shape, services) = assemble('{ null.asInstanceOf[Channel] }, '{ null.asInstanceOf[Dispatcher[IO]] })
-    shape.tpe.asType match {
-      case '[result] =>
+    def rpcMethods(channel: Expr[Channel], dispatcher: Expr[Dispatcher[IO]]): List[StagedMethod] =
+      schema.services match {
+        case List(service) => service.rpcs.map(rpc => stageRpc(service, rpc, channel, dispatcher))
+        case other =>
+          report.errorAndAbort(s"reflection staged ${other.length} services; `client` binds one service")
+      }
+
+    def bind(channel: Expr[Channel], dispatcher: Expr[Dispatcher[IO]]): Staged = {
+      val (root, _, top) = assemble(channel, dispatcher)
+      val methods = rpcMethods(channel, dispatcher)
+      val taken = top.toSet
+      methods.foreach { method =>
+        if taken.contains(method.name) then
+          report.errorAndAbort(s"rpc `${method.name}` collides with schema member `${method.name}`")
+      }
+      val tpe = methods.foldLeft(root.tpe) { (acc, method) =>
+        Refinement(acc, method.name, method.tpe)
+      }
+      val entries = methods.map { method =>
+        '{ (${ Expr(method.name) }, ${ method.body }: Any) }
+      }
+      val merged =
+        if entries.isEmpty then root.record
+        else '{ ${ root.record }.merge(Map[String, Any](${ Varargs(entries) }*)) }
+      new Staged(tpe, merged)
+    }
+
+    val bound = bind('{ null.asInstanceOf[Channel] }, '{ null.asInstanceOf[Dispatcher[IO]] })
+    val declared = schema.services.head
+    val path = schema.packageName.split('.').filter(_.nonEmpty).toList :+ declared.name
+    bound.tpe.asType match {
+      case '[svc] =>
         val built = '{
-          new SchemaClient[result]((channel: Channel, dispatcher: Dispatcher[IO]) =>
-            ${ assemble('channel, 'dispatcher)._1.record }.asInstanceOf[result]
-          )
+          val open = (channel: Channel, dispatcher: Dispatcher[IO]) =>
+            ${ bind('channel, 'dispatcher).record }.asInstanceOf[svc]
+          new ServiceClient[svc](for {
+            dispatcher <- Dispatcher.parallel[IO]
+            channel <- plaintext($host, $port)
+          } yield open(channel, dispatcher))
         }
-        serviceTypes(TypeRepr.of[SchemaClient].appliedTo(TypeRepr.of[result]), services).asType match {
+        val base = TypeRepr.of[ServiceClient].appliedTo(TypeRepr.of[svc])
+        val typedRepr = if declared.name == "Service" then base else serviceTypes(base, List(path -> bound.tpe))
+        typedRepr.asType match {
           case '[typed] => '{ $built.asInstanceOf[typed] }
         }
     }

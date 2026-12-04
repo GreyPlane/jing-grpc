@@ -14,6 +14,9 @@ trait Dispatch extends Selectable {
 }
 
 final class Record(fields: Map[String, Any]) extends Dispatch {
+  private[grpc] def merge(extra: Map[String, Any]): Record =
+    new Record(fields ++ extra)
+
   def selectDynamic(name: String): Any =
     fields.getOrElse(name, throw new NoSuchElementException(s"jing.grpc: no member '$name'"))
 
