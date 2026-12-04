@@ -1,6 +1,6 @@
 ThisBuild / scalaVersion := "3.7.4"
 ThisBuild / organization := "io.github.greyplan"
-ThisBuild / version := "0.0.1"
+ThisBuild / version := "0.0.2"
 
 val grpcVersion = "1.62.2"
 val fs2GrpcVersion = "3.1.2"
