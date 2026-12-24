@@ -20,10 +20,34 @@ enum Shape {
 
 final case class EnumDef(fullName: String, values: List[String])
 
-final case class Message(name: String, members: List[Member]) {
+final case class Message(name: String, members: List[Member], fullName: String = "") {
   def fields: List[Field] = members.collect { case Member.Value(field) => field }
 }
-final case class Rpc(name: String, input: Message, output: Message)
+
+final case class SealedOneof(optional: Boolean, cases: List[OneOfCase])
+
+object SealedOneof {
+  def from(members: List[Member]): Option[SealedOneof] = members match {
+    case List(Member.Choice(name, cases)) if name == "sealed_value" || name == "sealed_value_optional" =>
+      val records = cases.collect { case OneOfCase(_, _, Shape.Record(fullName, _)) => fullName }
+      if cases.nonEmpty && records.length == cases.length && records.distinct.length == cases.length then
+        Some(SealedOneof(name == "sealed_value_optional", cases))
+      else None
+    case _ => None
+  }
+
+  def from(shape: Shape): Option[SealedOneof] = shape match {
+    case Shape.Record(_, members) => from(members)
+    case _                        => None
+  }
+}
+final case class Rpc(
+    name: String,
+    input: Message,
+    output: Message,
+    clientStreaming: Boolean = false,
+    serverStreaming: Boolean = false,
+)
 final case class Service(name: String, fullName: String, rpcs: List[Rpc])
 
 final case class Schema(

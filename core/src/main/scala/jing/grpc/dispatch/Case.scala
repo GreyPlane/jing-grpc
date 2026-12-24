@@ -13,6 +13,8 @@ final class Case(
     values: Map[String, Any],
     private[grpc] val jingGrpcValue: ProtoValue,
 ) extends Dispatch {
+  private[grpc] def jingGrpcField(name: String): Any = selectDynamic(name)
+
   def selectDynamic(name: String): Any =
     values.getOrElse(name, throw new NoSuchElementException(s"jing.grpc: no member '$name'"))
 

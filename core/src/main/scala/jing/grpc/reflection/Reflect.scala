@@ -78,7 +78,7 @@ object Reflect {
     val rpcs = kept.result()
     if rpcs.isEmpty then
       throw new IllegalArgumentException(
-        s"no staged unary rpcs in ${service.getFullName}; skipped ${skipped.result().mkString(", ")}"
+        s"no staged rpcs in ${service.getFullName}; skipped ${skipped.result().mkString(", ")}"
       )
     Schema(
       packageName = service.getFile.getPackage,
@@ -91,18 +91,18 @@ object Reflect {
   }
 
   private def accept(method: com.google.protobuf.Descriptors.MethodDescriptor): Either[String, Rpc] =
-    if method.isClientStreaming || method.isServerStreaming then Left("streaming is outside this proof")
-    else if !scalaName(method.getName) then Left(s"`${method.getName}` is not a Scala member name")
+    if !scalaName(method.getName) then Left(s"`${method.getName}` is not a Scala member name")
     else
       (message(method.getInputType), message(method.getOutputType)) match {
-        case (Right(input), Right(output)) => Right(Rpc(method.getName, input, output))
-        case (Left(reason), _)             => Left(reason)
-        case (_, Left(reason))             => Left(reason)
+        case (Right(input), Right(output)) =>
+          Right(Rpc(method.getName, input, output, method.isClientStreaming, method.isServerStreaming))
+        case (Left(reason), _) => Left(reason)
+        case (_, Left(reason)) => Left(reason)
       }
 
   private def message(descriptor: Descriptor): Either[String, Message] =
     if !scalaName(descriptor.getName) then Left(s"message `${descriptor.getName}` is not a Scala member name")
-    else membersOf(descriptor, Set.empty).map(members => Message(descriptor.getName, members))
+    else membersOf(descriptor, Set.empty).map(members => Message(descriptor.getName, members, descriptor.getFullName))
 
   private def membersOf(descriptor: Descriptor, stack: Set[String]): Either[String, List[Member]] = {
     val fullName = descriptor.getFullName

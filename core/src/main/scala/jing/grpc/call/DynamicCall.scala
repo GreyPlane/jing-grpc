@@ -7,6 +7,7 @@ import cats.effect.std.Dispatcher
 import com.google.protobuf.ByteString
 import com.google.protobuf.Descriptors.{EnumValueDescriptor, FieldDescriptor, FileDescriptor, MethodDescriptor as ProtoMethod}
 import com.google.protobuf.DynamicMessage
+import fs2.Stream
 import fs2.grpc.client.{ClientOptions, Fs2ClientCall}
 import io.grpc.{Channel, Metadata, MethodDescriptor}
 import io.grpc.protobuf.ProtoUtils
@@ -26,7 +27,7 @@ object DynamicCall {
     val response = DynamicMessage.getDefaultInstance(method.getOutputType)
     MethodDescriptor
       .newBuilder(ProtoUtils.marshaller(request), ProtoUtils.marshaller(response))
-      .setType(MethodDescriptor.MethodType.UNARY)
+      .setType(methodType(method))
       .setFullMethodName(MethodDescriptor.generateFullMethodName(method.getService.getFullName, method.getName))
       .build()
   }
@@ -39,24 +40,86 @@ object DynamicCall {
   )(channel: Channel, dispatcher: Dispatcher[F]): F[DynamicMessage] = {
     val F = Async[F]
     F.defer {
-      val service = descriptors
-        .flatMap(_.getServices.asScala)
-        .find(_.getFullName == serviceFullName)
-        .getOrElse(throw new IllegalArgumentException(s"service $serviceFullName not found"))
-      val method = Option(service.findMethodByName(methodName))
-        .getOrElse(throw new IllegalArgumentException(s"method $methodName not found"))
-      val input = method.getInputType
-      val builder = DynamicMessage.newBuilder(input)
-      fields.foreach { (fieldName, value) =>
-        val field = Option(input.findFieldByName(fieldName))
-          .getOrElse(throw new IllegalArgumentException(s"field $fieldName not found"))
-        builder.setField(field, javaValue(field, value))
-      }
-      val request = builder.build()
+      val method = findMethod(descriptors, serviceFullName, methodName)
+      val request = encode(method.getInputType, fields)
       F.flatMap(
         Fs2ClientCall[F].apply(channel, methodDescriptor(method), dispatcher, ClientOptions.default)
       )(_.unaryToUnaryCall(request, new Metadata()))
     }
+  }
+
+  def invokeClient[F[_]: Async](
+      descriptors: List[FileDescriptor],
+      serviceFullName: String,
+      methodName: String,
+      requests: Stream[F, List[(String, ProtoValue)]],
+  )(channel: Channel, dispatcher: Dispatcher[F]): F[DynamicMessage] = {
+    val F = Async[F]
+    F.defer {
+      val method = findMethod(descriptors, serviceFullName, methodName)
+      val encoded = requests.map(fields => encode(method.getInputType, fields))
+      F.flatMap(
+        Fs2ClientCall[F].apply(channel, methodDescriptor(method), dispatcher, ClientOptions.default)
+      )(_.streamingToUnaryCall(encoded, new Metadata()))
+    }
+  }
+
+  def invokeServer[F[_]: Async](
+      descriptors: List[FileDescriptor],
+      serviceFullName: String,
+      methodName: String,
+      fields: List[(String, ProtoValue)],
+  )(channel: Channel, dispatcher: Dispatcher[F]): Stream[F, DynamicMessage] =
+    Stream.eval(Async[F].delay(findMethod(descriptors, serviceFullName, methodName))).flatMap { method =>
+      val request = encode(method.getInputType, fields)
+      Stream
+        .eval(Fs2ClientCall[F].apply(channel, methodDescriptor(method), dispatcher, ClientOptions.default))
+        .flatMap(_.unaryToStreamingCall(request, new Metadata()))
+    }
+
+  def invokeBidi[F[_]: Async](
+      descriptors: List[FileDescriptor],
+      serviceFullName: String,
+      methodName: String,
+      requests: Stream[F, List[(String, ProtoValue)]],
+  )(channel: Channel, dispatcher: Dispatcher[F]): Stream[F, DynamicMessage] =
+    Stream.eval(Async[F].delay(findMethod(descriptors, serviceFullName, methodName))).flatMap { method =>
+      val encoded = requests.map(fields => encode(method.getInputType, fields))
+      Stream
+        .eval(Fs2ClientCall[F].apply(channel, methodDescriptor(method), dispatcher, ClientOptions.default))
+        .flatMap(_.streamingToStreamingCall(encoded, new Metadata()))
+    }
+
+  private def methodType(method: ProtoMethod): MethodDescriptor.MethodType =
+    if method.isClientStreaming && method.isServerStreaming then MethodDescriptor.MethodType.BIDI_STREAMING
+    else if method.isClientStreaming then MethodDescriptor.MethodType.CLIENT_STREAMING
+    else if method.isServerStreaming then MethodDescriptor.MethodType.SERVER_STREAMING
+    else MethodDescriptor.MethodType.UNARY
+
+  private def findMethod(
+      descriptors: List[FileDescriptor],
+      serviceFullName: String,
+      methodName: String,
+  ): ProtoMethod = {
+    val service = descriptors
+      .flatMap(_.getServices.asScala)
+      .find(_.getFullName == serviceFullName)
+      .getOrElse(throw new IllegalArgumentException(s"service $serviceFullName not found"))
+    Option(service.findMethodByName(methodName))
+      .getOrElse(throw new IllegalArgumentException(s"method $methodName not found"))
+  }
+
+  private def encode(
+      input: com.google.protobuf.Descriptors.Descriptor,
+      fields: List[(String, ProtoValue)],
+  ): DynamicMessage = {
+    val builder = DynamicMessage.newBuilder(input)
+    fields.foreach { (fieldName, value) =>
+      val field = Option(input.findFieldByName(fieldName))
+        .getOrElse(throw new IllegalArgumentException(s"field $fieldName not found"))
+      builder.setField(field, javaValue(field, value))
+    }
+    builder.build()
   }
 
   def hasField(message: DynamicMessage, field: String): Boolean =
