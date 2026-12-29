@@ -680,7 +680,11 @@ private[grpc] object Stage {
       readChoiceType(cases).asType match {
         case '[choice] =>
           '{
-            new Record(Map[String, Any](${ Varargs(entries) }*))
+            new Record(
+              scala.collection.immutable.ListMap[String, Any](
+                ${ Varargs(entries) }*
+              )
+            )
               .asInstanceOf[choice]
           }
       }
@@ -737,8 +741,11 @@ private[grpc] object Stage {
         '{
           new Case(
             ${ Expr(choice.name) },
-            Map(${ Expr(choice.name) } -> $value),
-            ${ pack(choice.shape, value) }
+            scala.collection.immutable.ListMap(
+              ${ Expr(choice.name) } -> $value
+            ),
+            ${ pack(choice.shape, value) },
+            ${ Expr(sealedCaseName(choice)) }
           )
         }
       case Shape.Record(_, members) =>
@@ -754,7 +761,8 @@ private[grpc] object Stage {
           new Case(
             ${ Expr(choice.name) },
             ${ valueMapFromTuple(tuple, members) },
-            ProtoValue.Msg(${ wireFromTuple(tuple, members) })
+            ProtoValue.Msg(${ wireFromTuple(tuple, members) }),
+            ${ Expr(sealedCaseName(choice)) }
           )
         }
       case other =>
@@ -775,8 +783,14 @@ private[grpc] object Stage {
           )
         }
       }
-      if entries.isEmpty then '{ Map.empty[String, Any] }
-      else '{ Map[String, Any](${ Varargs(entries) }*) }
+      if entries.isEmpty then
+        '{ scala.collection.immutable.ListMap.empty[String, Any] }
+      else
+        '{
+          scala.collection.immutable.ListMap[String, Any](
+            ${ Varargs(entries) }*
+          )
+        }
     }
 
     def tupleAny(elems: List[Expr[Any]]): Expr[Any] = {
@@ -909,7 +923,8 @@ private[grpc] object Stage {
 
     def stageSealed(sealedOneof: SealedOneof): Staged = {
       sealedOneof.cases.foreach { choice =>
-        if choice.name == "Empty" then
+        val name = sealedCaseName(choice)
+        if choice.name == "Empty" || name == "Empty" then
           report.errorAndAbort(
             "sealed oneof case `Empty` collides with the unset case"
           )
@@ -935,7 +950,7 @@ private[grpc] object Stage {
           }
         case _ => List(choice.name)
       }
-      val result = caseType(choice)
+      val result = caseType(choice, sealedCaseName(choice))
       val tpe = TypeRepr.of[Constructor[Any]] match {
         case AppliedType(tycon, _) => tycon.appliedTo(List(result))
         case other                 => report.errorAndAbort(other.show)
@@ -943,11 +958,12 @@ private[grpc] object Stage {
       val body = '{
         new Constructor[Any](
           ${ Expr(names) },
-          (args: Seq[Any]) => ${ buildCase[Any](choice, '{ args }) },
+          (args: Seq[Any]) =>
+            ${ buildCase[Any](choice, '{ args }, sealedCaseName(choice)) },
           (value: Any) => ${ extractCase(choice, '{ value }) }
         )
       }
-      (choice.name, tpe, body)
+      (sealedCaseName(choice), tpe, body)
     }
 
     def extractCase(choice: OneOfCase, value: Expr[Any]): Expr[Option[Any]] =
@@ -994,21 +1010,28 @@ private[grpc] object Stage {
       val body = result.asType match {
         case '[selected] =>
           '{ (args: Seq[Any]) =>
-            ${ buildCase[selected](choice, '{ args }) }
+            ${ buildCase[selected](choice, '{ args }, choice.name) }
           }
       }
       new StagedMethod(choice.name, methodType, body)
     }
 
-    def buildCase[A: Type](choice: OneOfCase, args: Expr[Seq[Any]]): Expr[A] =
+    def buildCase[A: Type](
+        choice: OneOfCase,
+        args: Expr[Seq[Any]],
+        caseName: String
+    ): Expr[A] =
       choice.shape match {
         case Shape.Record(_, members) if underlying(members).isDefined =>
           val value = at(args, 0)
           '{
             new Case(
               ${ Expr(choice.name) },
-              Map(${ Expr(choice.name) } -> $value),
-              ${ pack(choice.shape, value) }
+              scala.collection.immutable.ListMap(
+                ${ Expr(choice.name) } -> $value
+              ),
+              ${ pack(choice.shape, value) },
+              ${ Expr(caseName) }
             )
               .asInstanceOf[A]
           }
@@ -1017,7 +1040,8 @@ private[grpc] object Stage {
             new Case(
               ${ Expr(choice.name) },
               ${ valueMap(args, members) },
-              ProtoValue.Msg(${ wireEntries(args, members) })
+              ProtoValue.Msg(${ wireEntries(args, members) }),
+              ${ Expr(caseName) }
             )
               .asInstanceOf[A]
           }
@@ -1026,8 +1050,11 @@ private[grpc] object Stage {
           '{
             new Case(
               ${ Expr(choice.name) },
-              Map(${ Expr(choice.name) } -> $value),
-              ${ pack(other, value) }
+              scala.collection.immutable.ListMap(
+                ${ Expr(choice.name) } -> $value
+              ),
+              ${ pack(other, value) },
+              ${ Expr(caseName) }
             ).asInstanceOf[A]
           }
       }
@@ -1039,8 +1066,14 @@ private[grpc] object Stage {
       val entries = members.zipWithIndex.map { (member, index) =>
         '{ (${ Expr(memberName(member)) }, ${ at(args, index) }) }
       }
-      if entries.isEmpty then '{ Map.empty[String, Any] }
-      else '{ Map[String, Any](${ Varargs(entries) }*) }
+      if entries.isEmpty then
+        '{ scala.collection.immutable.ListMap.empty[String, Any] }
+      else
+        '{
+          scala.collection.immutable.ListMap[String, Any](
+            ${ Varargs(entries) }*
+          )
+        }
     }
 
     def named(kind: String, methods: List[StagedMethod]): Staged = {
@@ -1075,8 +1108,16 @@ private[grpc] object Stage {
     }
 
     def record(entries: List[Expr[(String, Any)]]): Expr[Record] =
-      if entries.isEmpty then '{ new Record(Map.empty[String, Any]) }
-      else '{ new Record(Map[String, Any](${ Varargs(entries) }*)) }
+      if entries.isEmpty then
+        '{ new Record(scala.collection.immutable.ListMap.empty[String, Any]) }
+      else
+        '{
+          new Record(
+            scala.collection.immutable.ListMap[String, Any](
+              ${ Varargs(entries) }*
+            )
+          )
+        }
 
     def at(args: Expr[Seq[Any]], index: Int): Expr[Any] =
       '{ $args(${ Expr(index) }) }
@@ -1187,7 +1228,7 @@ private[grpc] object Stage {
 
     def writeSealed(sealedOneof: SealedOneof): TypeRepr = {
       val union = sealedOneof.cases
-        .map(caseType)
+        .map(choice => caseType(choice, sealedCaseName(choice)))
         .reduceLeft((left, right) => OrType(left, right))
       if sealedOneof.optional then union
       else OrType(union, TypeRepr.of[Empty.type])
@@ -1195,26 +1236,32 @@ private[grpc] object Stage {
 
     def readSealed(sealedOneof: SealedOneof): TypeRepr = {
       val union = sealedOneof.cases
-        .map(readCaseType)
+        .map(choice => readCaseType(choice, sealedCaseName(choice)))
         .reduceLeft((left, right) => OrType(left, right))
       if sealedOneof.optional then union
       else OrType(union, TypeRepr.of[Empty.type])
     }
 
-    def readCaseType(choice: OneOfCase): TypeRepr = choice.shape match {
-      case Shape.Record(_, members) if underlying(members).nonEmpty =>
-        val field = underlying(members).get
-        Refinement(
-          taggedCase(choice),
-          choice.name,
-          readType(field.shape, field.optional)
-        )
-      case Shape.Record(_, members) =>
-        members.foldLeft(taggedCase(choice)) { (acc, member) =>
-          Refinement(acc, memberName(member), readMemberType(member))
-        }
-      case other =>
-        Refinement(taggedCase(choice), choice.name, readType(other, false))
+    def readCaseType(
+        choice: OneOfCase,
+        tag: String = ""
+    ): TypeRepr = {
+      val caseTag = if tag.isEmpty then choice.name else tag
+      choice.shape match {
+        case Shape.Record(_, members) if underlying(members).nonEmpty =>
+          val field = underlying(members).get
+          Refinement(
+            taggedCase(caseTag),
+            choice.name,
+            readType(field.shape, field.optional)
+          )
+        case Shape.Record(_, members) =>
+          members.foldLeft(taggedCase(caseTag)) { (acc, member) =>
+            Refinement(acc, memberName(member), readMemberType(member))
+          }
+        case other =>
+          Refinement(taggedCase(caseTag), choice.name, readType(other, false))
+      }
     }
 
     def readMemberType(member: Member): TypeRepr = member match {
@@ -1223,31 +1270,50 @@ private[grpc] object Stage {
     }
 
     def choiceUnion(cases: List[OneOfCase]): TypeRepr =
-      cases.map(caseType).reduceLeft((left, right) => OrType(left, right))
+      cases
+        .map(choice => caseType(choice))
+        .reduceLeft((left, right) => OrType(left, right))
 
-    def taggedCase(choice: OneOfCase): TypeRepr =
+    def taggedCase(name: String): TypeRepr =
       TypeRepr.of[Case[String]] match {
         case AppliedType(tycon, _) =>
           tycon.appliedTo(
-            List(ConstantType(StringConstant(choice.name)))
+            List(ConstantType(StringConstant(name)))
           )
         case other => report.errorAndAbort(other.show)
       }
 
-    def caseType(choice: OneOfCase): TypeRepr = choice.shape match {
-      case Shape.Record(_, members) if underlying(members).nonEmpty =>
-        val field = underlying(members).get
-        Refinement(
-          taggedCase(choice),
-          choice.name,
-          writeType(field.shape, field.optional)
+    def caseType(choice: OneOfCase, tag: String = ""): TypeRepr = {
+      val caseTag = if tag.isEmpty then choice.name else tag
+      choice.shape match {
+        case Shape.Record(_, members) if underlying(members).nonEmpty =>
+          val field = underlying(members).get
+          Refinement(
+            taggedCase(caseTag),
+            choice.name,
+            writeType(field.shape, field.optional)
+          )
+        case Shape.Record(_, members) =>
+          members.foldLeft(taggedCase(caseTag)) { (acc, member) =>
+            Refinement(acc, memberName(member), paramTypes(List(member)).head)
+          }
+        case other =>
+          Refinement(taggedCase(caseTag), choice.name, writeType(other, false))
+      }
+    }
+
+    def sealedCaseName(choice: OneOfCase): String = choice.shape match {
+      case Shape.Record(fullName, _) =>
+        val name = fullName.split('.').lastOption.getOrElse(fullName)
+        if scalaIdent(name) then name
+        else
+          report.errorAndAbort(
+            s"sealed oneof case `${choice.name}` message `$name` is not a Scala member name"
+          )
+      case _ =>
+        report.errorAndAbort(
+          s"sealed oneof case `${choice.name}` is not a message"
         )
-      case Shape.Record(_, members) =>
-        members.foldLeft(taggedCase(choice)) { (acc, member) =>
-          Refinement(acc, memberName(member), paramTypes(List(member)).head)
-        }
-      case other =>
-        Refinement(taggedCase(choice), choice.name, writeType(other, false))
     }
 
     def readChoiceType(cases: List[OneOfCase]): TypeRepr =
@@ -1448,7 +1514,13 @@ private[grpc] object Stage {
       val merged =
         if entries.isEmpty then root.record
         else
-          '{ ${ root.record }.merge(Map[String, Any](${ Varargs(entries) }*)) }
+          '{
+            ${ root.record }.merge(
+              scala.collection.immutable.ListMap[String, Any](
+                ${ Varargs(entries) }*
+              )
+            )
+          }
       new Staged(tpe, merged)
     }
 

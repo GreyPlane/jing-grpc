@@ -48,7 +48,7 @@ object switch {
       )
       .void
 
-  def searchReconlineProjects(api: reconline.Service): IO[List[String]] = {
+  def searchReconlineProjects(api: reconline.Service) = {
     val enums = api.com.stey.common.sorter.grpc.Sorter.Order
     api
       .ReconlineProjectInfoSearch(
@@ -73,7 +73,6 @@ object switch {
           )
         ),
       )
-      .map(_.projectInfos.map(_.idHotel))
   }
 
 }

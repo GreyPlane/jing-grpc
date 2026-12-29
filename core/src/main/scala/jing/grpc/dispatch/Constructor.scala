@@ -8,7 +8,7 @@ import scala.quoted.*
   * The type argument is that case, so hover shows the case definition. Named
   * and positional calls are checked against the case fields. `unapply` returns
   * the case so a response can be matched with
-  * `OutStream.receiveMessage(message)`.
+  * `OutStream.ReceiveMessage(message)`.
   */
 final class Constructor[C](
     names: List[String],
