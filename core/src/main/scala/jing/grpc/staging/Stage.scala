@@ -432,8 +432,8 @@ private[grpc] object Stage {
     def wireSealed(value: Expr[Any]): Expr[List[(String, ProtoValue)]] =
       '{
         $value match {
-          case Empty          => List.empty[(String, ProtoValue)]
-          case selected: Case =>
+          case Empty             => List.empty[(String, ProtoValue)]
+          case selected: Case[?] =>
             List((selected.jingGrpcCase, selected.jingGrpcValue))
           case other =>
             throw new IllegalArgumentException(
@@ -593,7 +593,7 @@ private[grpc] object Stage {
         }
       case Member.Choice(_, _) =>
         '{
-          val selected = $value.asInstanceOf[Case]
+          val selected = $value.asInstanceOf[Case[String]]
           Some((selected.jingGrpcCase, selected.jingGrpcValue))
         }
     }
@@ -914,33 +914,34 @@ private[grpc] object Stage {
             "sealed oneof case `Empty` collides with the unset case"
           )
       }
-      val ctors = sealedOneof.cases.map(stageSealedCase(sealedOneof, _))
+      val ctors = sealedOneof.cases.map(stageSealedCase)
       val members =
         if sealedOneof.optional then ctors
         else ctors :+ (("Empty", TypeRepr.of[Empty.type], '{ Empty }))
-      namedValues("sealed oneof", members)
+      val staged = namedValues("sealed oneof", members)
+      val union = writeSealed(sealedOneof)
+      new Staged(
+        Refinement(staged.tpe, "Value", TypeBounds(union, union)),
+        staged.record
+      )
     }
 
-    def stageSealedCase(
-        sealedOneof: SealedOneof,
-        choice: OneOfCase
-    ): (String, TypeRepr, Expr[Any]) = {
-      val (names, _) = choice.shape match {
+    def stageSealedCase(choice: OneOfCase): (String, TypeRepr, Expr[Any]) = {
+      val names = choice.shape match {
         case Shape.Record(_, members) =>
           underlying(members) match {
-            case Some(_) => (List(choice.name), Nil)
-            case None    => (paramNames(members), Nil)
+            case Some(_) => List(choice.name)
+            case None    => paramNames(members)
           }
-        case _ => (List(choice.name), Nil)
+        case _ => List(choice.name)
       }
-      val result = writeSealed(sealedOneof)
-      val payload = casePayloadType(choice)
-      val tpe = TypeRepr.of[Constructor[Any, Any]] match {
-        case AppliedType(tycon, _) => tycon.appliedTo(List(result, payload))
+      val result = caseType(choice)
+      val tpe = TypeRepr.of[Constructor[Any]] match {
+        case AppliedType(tycon, _) => tycon.appliedTo(List(result))
         case other                 => report.errorAndAbort(other.show)
       }
       val body = '{
-        new Constructor[Any, Any](
+        new Constructor[Any](
           ${ Expr(names) },
           (args: Seq[Any]) => ${ buildCase[Any](choice, '{ args }) },
           (value: Any) => ${ extractCase(choice, '{ value }) }
@@ -949,39 +950,15 @@ private[grpc] object Stage {
       (choice.name, tpe, body)
     }
 
-    def casePayloadType(choice: OneOfCase): TypeRepr = choice.shape match {
-      case Shape.Record(_, members) =>
-        underlying(members) match {
-          case Some(field) => readType(field.shape, field.optional)
-          case None        => readRecord(members)
-        }
-      case other => readType(other, false)
-    }
-
     def extractCase(choice: OneOfCase, value: Expr[Any]): Expr[Option[Any]] =
       '{
         $value match {
-          case selected: Case if selected.jingGrpcCase == ${
+          case selected: Case[?] if selected.jingGrpcCase == ${
                 Expr(choice.name)
               } =>
-            Some(${ casePayload(choice, '{ selected }) })
+            Some(selected)
           case _ => None
         }
-      }
-
-    def casePayload(choice: OneOfCase, selected: Expr[Case]): Expr[Any] =
-      choice.shape match {
-        case Shape.Record(_, members) if underlying(members).isDefined =>
-          '{ $selected.jingGrpcField(${ Expr(choice.name) }) }
-        case Shape.Record(_, members) =>
-          val elems = members.map { member =>
-            '{ $selected.jingGrpcField(${ Expr(memberName(member)) }) }
-          }
-          readRecord(members).asType match {
-            case '[payload] => '{ ${ tupleAny(elems) }.asInstanceOf[payload] }
-          }
-        case _ =>
-          '{ $selected.jingGrpcField(${ Expr(choice.name) }) }
       }
 
     def namedValues(
@@ -1228,16 +1205,16 @@ private[grpc] object Stage {
       case Shape.Record(_, members) if underlying(members).nonEmpty =>
         val field = underlying(members).get
         Refinement(
-          TypeRepr.of[Case],
+          taggedCase(choice),
           choice.name,
           readType(field.shape, field.optional)
         )
       case Shape.Record(_, members) =>
-        members.foldLeft(TypeRepr.of[Case]) { (acc, member) =>
+        members.foldLeft(taggedCase(choice)) { (acc, member) =>
           Refinement(acc, memberName(member), readMemberType(member))
         }
       case other =>
-        Refinement(TypeRepr.of[Case], choice.name, readType(other, false))
+        Refinement(taggedCase(choice), choice.name, readType(other, false))
     }
 
     def readMemberType(member: Member): TypeRepr = member match {
@@ -1248,20 +1225,29 @@ private[grpc] object Stage {
     def choiceUnion(cases: List[OneOfCase]): TypeRepr =
       cases.map(caseType).reduceLeft((left, right) => OrType(left, right))
 
+    def taggedCase(choice: OneOfCase): TypeRepr =
+      TypeRepr.of[Case[String]] match {
+        case AppliedType(tycon, _) =>
+          tycon.appliedTo(
+            List(ConstantType(StringConstant(choice.name)))
+          )
+        case other => report.errorAndAbort(other.show)
+      }
+
     def caseType(choice: OneOfCase): TypeRepr = choice.shape match {
       case Shape.Record(_, members) if underlying(members).nonEmpty =>
         val field = underlying(members).get
         Refinement(
-          TypeRepr.of[Case],
+          taggedCase(choice),
           choice.name,
           writeType(field.shape, field.optional)
         )
       case Shape.Record(_, members) =>
-        members.foldLeft(TypeRepr.of[Case]) { (acc, member) =>
+        members.foldLeft(taggedCase(choice)) { (acc, member) =>
           Refinement(acc, memberName(member), paramTypes(List(member)).head)
         }
       case other =>
-        Refinement(TypeRepr.of[Case], choice.name, writeType(other, false))
+        Refinement(taggedCase(choice), choice.name, writeType(other, false))
     }
 
     def readChoiceType(cases: List[OneOfCase]): TypeRepr =

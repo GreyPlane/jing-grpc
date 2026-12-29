@@ -17,7 +17,7 @@ object im {
     "com.stey.im.api.grpc.connect.SteyImConnectService"
   )
 
-  def chat(api: connect.Service, u1: UUID): Stream[IO, ?] = {
+  def chat(api: connect.Service, u1: UUID): IO[Unit] = {
     val in = api.com.stey.im.api.grpc.connect.instream.InStream
     val out = api.com.stey.im.api.grpc.connect.outstream.OutStream
     val enums = api.com.stey.im.api.grpc.enums
@@ -34,15 +34,15 @@ object im {
       capabilities = Nil
     )
 
-    val input =
-      Stream(
+
+    val input: Stream[IO, in.Value] =
+      Stream[IO, in.Value](
         in.connect(
           accountId = u1.toString,
-          accountLoginSource =
-            enums.Portal.PORTAL_APP,
+          portal = enums.Portal.PORTAL_APP,
           at = None
         )
-      ) ++ Stream(groupMessage).delayBy[IO](3.seconds) ++
+      ) ++ Stream[IO, in.Value](groupMessage).delayBy[IO](3.seconds) ++
         Stream.empty.delayBy[IO](10.minutes)
 
     api
@@ -59,6 +59,8 @@ object im {
         case _ =>
           IO.unit
       }
+      .compile
+      .drain
   }
 
 }
